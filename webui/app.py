@@ -49,6 +49,22 @@ PAGE = """
       border-radius: 9px;
       font: inherit;
     }
+    input[type="checkbox"] {
+      width: auto;
+      padding: 0;
+      accent-color: #69d6b2;
+    }
+    select[multiple] { min-height: 150px; }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      margin: 12px 0;
+    }
+    .check-row label {
+      display: inline;
+      margin: 0;
+    }
     .row {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -127,6 +143,38 @@ PAGE = """
       </div>
     </div>
 
+    <div class="check-row">
+      <input id="embed-thumbnail" type="checkbox">
+      <label for="embed-thumbnail">Embed thumbnail</label>
+    </div>
+
+    <div class="check-row">
+      <input id="embed-chapters" type="checkbox">
+      <label for="embed-chapters">Embed chapters</label>
+    </div>
+
+    <label for="sponsorblock-categories">SponsorBlock categories</label>
+    <select id="sponsorblock-categories" multiple>
+      <option value="sponsor">Sponsor</option>
+      <option value="selfpromo">Self-promotion</option>
+      <option value="interaction">Interaction reminder</option>
+      <option value="intro">Intro</option>
+      <option value="outro">Outro</option>
+      <option value="preview">Preview</option>
+      <option value="music_offtopic">Off-topic music</option>
+      <option value="filler">Filler</option>
+    </select>
+    <div class="muted">
+      Use Ctrl-click (Windows/Linux) or Command-click (Mac) to select multiple categories.
+    </div>
+
+    <div class="check-row">
+      <input id="sponsorblock-remove" type="checkbox">
+      <label for="sponsorblock-remove">
+        Remove selected sections when possible
+      </label>
+    </div>
+
     <label for="command">Command preview</label>
     <pre id="command"></pre>
     <button type="button" class="secondary" onclick="copyCommand()">
@@ -156,38 +204,80 @@ PAGE = """
   const commandBox = document.getElementById("command");
   const resultBox = document.getElementById("result");
   const queueBox = document.getElementById("queue");
+  const embedThumbnailInput = document.getElementById("embed-thumbnail");
+  const embedChaptersInput = document.getElementById("embed-chapters");
+  const sponsorblockCategoriesInput =
+    document.getElementById("sponsorblock-categories");
+  const sponsorblockRemoveInput =
+    document.getElementById("sponsorblock-remove");
 
   function shellQuote(value) {
-    return "'" + value.replaceAll("'", "'\\\\''") + "'";
+    return "'" + String(value).replaceAll("'", "'\\\\''") + "'";
+  }
+
+  function selectedSponsorblockCategories() {
+    return Array.from(
+      sponsorblockCategoriesInput.selectedOptions,
+      option => option.value
+    );
+  }
+
+  function currentOptions() {
+    return {
+      embed_thumbnail: embedThumbnailInput.checked,
+      embed_chapters: embedChaptersInput.checked,
+      sponsorblock_categories: selectedSponsorblockCategories(),
+      sponsorblock_remove: sponsorblockRemoveInput.checked
+    };
   }
 
   function updateCommand() {
     const url = urlInput.value.trim() || "URL";
+    const options = currentOptions();
+    const args = ["yt-dlp"];
 
     if (modeInput.value === "audio") {
-      qualityBox.style.display = "none";
-      commandBox.textContent =
-        "yt-dlp -x --audio-format mp3 --audio-quality 192K " +
-        shellQuote(url);
-      return;
+      args.push("-x", "--audio-format", "mp3", "--audio-quality", "192K");
+    } else {
+      const quality = qualityInput.value;
+      const format = quality === "best"
+        ? "bv*+ba/b"
+        : "bv*[height<=" + quality + "]+ba/b[height<=" + quality + "]/b";
+
+      args.push("-f", format);
     }
 
-    qualityBox.style.display = "";
+    if (options.embed_thumbnail) {
+      args.push("--embed-thumbnail");
+    }
 
-    const quality = qualityInput.value;
-    const format = quality === "best"
-      ? "bv*+ba/b"
-      : "bv*[height<=" + quality + "]+ba/b[height<=" + quality + "]/b";
+    if (options.embed_chapters) {
+      args.push("--embed-metadata");
+    }
 
-    commandBox.textContent =
-      "yt-dlp -f " + shellQuote(format) + " " + shellQuote(url);
+    if (options.sponsorblock_categories.length) {
+      args.push(
+        options.sponsorblock_remove
+          ? "--sponsorblock-remove"
+          : "--sponsorblock-mark",
+        options.sponsorblock_categories.join(",")
+      );
+    }
+
+    args.push(url);
+    commandBox.textContent = args.map(shellQuote).join(" ");
+    qualityBox.style.display = modeInput.value === "audio" ? "none" : "";
   }
 
   function saveSettings() {
     localStorage.setItem("yt-dlp-settings", JSON.stringify({
       url: urlInput.value,
       mode: modeInput.value,
-      quality: qualityInput.value
+      quality: qualityInput.value,
+      embed_thumbnail: embedThumbnailInput.checked,
+      embed_chapters: embedChaptersInput.checked,
+      sponsorblock_categories: selectedSponsorblockCategories(),
+      sponsorblock_remove: sponsorblockRemoveInput.checked
     }));
   }
 
@@ -196,9 +286,21 @@ PAGE = """
       const settings = JSON.parse(
         localStorage.getItem("yt-dlp-settings") || "{}"
       );
+
       if (settings.url) urlInput.value = settings.url;
       if (settings.mode) modeInput.value = settings.mode;
       if (settings.quality) qualityInput.value = settings.quality;
+
+      embedThumbnailInput.checked = Boolean(settings.embed_thumbnail);
+      embedChaptersInput.checked = Boolean(settings.embed_chapters);
+      sponsorblockRemoveInput.checked = Boolean(settings.sponsorblock_remove);
+
+      if (Array.isArray(settings.sponsorblock_categories)) {
+        for (const option of sponsorblockCategoriesInput.options) {
+          option.selected =
+            settings.sponsorblock_categories.includes(option.value);
+        }
+      }
     } catch (_) {
       // Ignore malformed local settings.
     }
@@ -231,7 +333,8 @@ PAGE = """
         body: JSON.stringify({
           url,
           mode: modeInput.value,
-          quality: qualityInput.value
+          quality: qualityInput.value,
+          ...currentOptions()
         })
       });
 
@@ -265,7 +368,8 @@ PAGE = """
         body: JSON.stringify({
           url,
           mode: modeInput.value,
-          quality: qualityInput.value
+          quality: qualityInput.value,
+          ...currentOptions()
         })
       });
 
@@ -311,11 +415,11 @@ PAGE = """
       }
 
       queueBox.innerHTML = jobs.map(job => {
-        const request = job.request || {};
-        const title = job.result?.title || request.url || job.job_id;
+        const jobRequest = job.request || {};
+        const title = job.result?.title || jobRequest.url || job.job_id;
         const details = [
-          request.mode,
-          request.mode === "video" ? request.quality : null
+          jobRequest.mode,
+          jobRequest.mode === "video" ? jobRequest.quality : null
         ].filter(Boolean).join(" · ");
 
         return `<div class="queue-item">
@@ -333,17 +437,32 @@ PAGE = """
   }
 
   loadSettings();
+
   urlInput.addEventListener("input", () => {
     updateCommand();
     saveSettings();
   });
+
   modeInput.addEventListener("change", () => {
     updateCommand();
     saveSettings();
   });
+
   qualityInput.addEventListener("change", () => {
     updateCommand();
     saveSettings();
+  });
+
+  [
+    embedThumbnailInput,
+    embedChaptersInput,
+    sponsorblockCategoriesInput,
+    sponsorblockRemoveInput
+  ].forEach(input => {
+    input.addEventListener("change", () => {
+      updateCommand();
+      saveSettings();
+    });
   });
 
   updateCommand();
