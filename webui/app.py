@@ -3,6 +3,7 @@ import os
 import requests
 from flask import Flask, jsonify, render_template_string, request
 
+
 app = Flask(__name__)
 API = os.getenv("YT_DLP_API", "http://yt-dlp-api:8000")
 
@@ -25,6 +26,7 @@ PAGE = """
     }
     main { max-width: 760px; margin: auto; }
     h1 { margin: 0 0 8px; font-size: 30px; }
+    h2 { margin: 0 0 8px; font-size: 21px; }
     .muted { color: #9aa5bc; }
     .card {
       margin-top: 22px;
@@ -75,6 +77,19 @@ PAGE = """
       background: #080c16;
       color: #b9e8d7;
     }
+    .queue-item {
+      margin-top: 12px;
+      padding: 13px;
+      border: 1px solid #28334b;
+      border-radius: 9px;
+      overflow-wrap: anywhere;
+    }
+    .queue-status {
+      float: right;
+      color: #69d6b2;
+      text-transform: capitalize;
+    }
+    .queue-error { color: #ff9c9c; margin-top: 6px; }
     @media (max-width: 560px) {
       .row { grid-template-columns: 1fr; }
       .card { padding: 16px; }
@@ -85,7 +100,7 @@ PAGE = """
 <main>
   <h1>yt-dlp downloader</h1>
   <div class="muted">
-    Choose options, preview the command, and send the job to your server.
+    Choose options, preview the command, and send a job to the shared queue.
   </div>
 
   <section class="card">
@@ -114,13 +129,22 @@ PAGE = """
 
     <label for="command">Command preview</label>
     <pre id="command"></pre>
+    <button type="button" class="secondary" onclick="copyCommand()">
+      Copy command
+    </button>
 
-    <button type="button" onclick="downloadMedia()">Download</button>
+    <button type="button" onclick="downloadMedia()">Add to queue</button>
     <button type="button" class="secondary" onclick="getMetadata()">
       Get metadata
     </button>
 
     <pre id="result">Results will appear here.</pre>
+  </section>
+
+  <section class="card">
+    <h2>Shared download queue</h2>
+    <div class="muted">Updates are visible to all clients using this server.</div>
+    <div id="queue">Loading queue…</div>
   </section>
 </main>
 
@@ -131,6 +155,7 @@ PAGE = """
   const qualityBox = document.getElementById("quality-box");
   const commandBox = document.getElementById("command");
   const resultBox = document.getElementById("result");
+  const queueBox = document.getElementById("queue");
 
   function shellQuote(value) {
     return "'" + value.replaceAll("'", "'\\\\''") + "'";
@@ -158,6 +183,37 @@ PAGE = """
       "yt-dlp -f " + shellQuote(format) + " " + shellQuote(url);
   }
 
+  function saveSettings() {
+    localStorage.setItem("yt-dlp-settings", JSON.stringify({
+      url: urlInput.value,
+      mode: modeInput.value,
+      quality: qualityInput.value
+    }));
+  }
+
+  function loadSettings() {
+    try {
+      const settings = JSON.parse(
+        localStorage.getItem("yt-dlp-settings") || "{}"
+      );
+      if (settings.url) urlInput.value = settings.url;
+      if (settings.mode) modeInput.value = settings.mode;
+      if (settings.quality) qualityInput.value = settings.quality;
+    } catch (_) {
+      // Ignore malformed local settings.
+    }
+  }
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, char => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;"
+    })[char]);
+  }
+
   async function submit(path) {
     const url = urlInput.value.trim();
 
@@ -173,40 +229,136 @@ PAGE = """
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          url: url,
+          url,
           mode: modeInput.value,
           quality: qualityInput.value
         })
       });
 
       const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || data.error || "Request failed");
+      }
+
       resultBox.textContent = JSON.stringify(data, null, 2);
     } catch (error) {
-      resultBox.textContent = "Request failed: " + error;
+      resultBox.textContent = "Request failed: " + error.message;
     }
   }
 
-  function downloadMedia() {
-    submit("/download");
+  async function downloadMedia() {
+    const url = urlInput.value.trim();
+
+    if (!url) {
+      resultBox.textContent = "Enter a URL first.";
+      return;
+    }
+
+    saveSettings();
+    resultBox.textContent = "Adding to shared queue…";
+
+    try {
+      const response = await fetch("/queue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url,
+          mode: modeInput.value,
+          quality: qualityInput.value
+        })
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || data.error || "Could not enqueue job");
+      }
+
+      resultBox.textContent = `Queued job ${data.job_id}`;
+      refreshQueue();
+    } catch (error) {
+      resultBox.textContent = "Request failed: " + error.message;
+    }
   }
 
   function getMetadata() {
+    saveSettings();
     submit("/metadata");
   }
 
-  urlInput.addEventListener("input", updateCommand);
-  modeInput.addEventListener("change", updateCommand);
-  qualityInput.addEventListener("change", updateCommand);
+  async function copyCommand() {
+    try {
+      await navigator.clipboard.writeText(commandBox.textContent);
+      resultBox.textContent = "Command copied.";
+    } catch (_) {
+      resultBox.textContent = "Could not copy command.";
+    }
+  }
+
+  async function refreshQueue() {
+    try {
+      const response = await fetch("/queue");
+      const jobs = await response.json();
+
+      if (!response.ok) {
+        throw new Error("Could not load queue");
+      }
+
+      if (!jobs.length) {
+        queueBox.textContent = "No queued or recent jobs.";
+        return;
+      }
+
+      queueBox.innerHTML = jobs.map(job => {
+        const request = job.request || {};
+        const title = job.result?.title || request.url || job.job_id;
+        const details = [
+          request.mode,
+          request.mode === "video" ? request.quality : null
+        ].filter(Boolean).join(" · ");
+
+        return `<div class="queue-item">
+          <span class="queue-status">${escapeHtml(job.status)}</span>
+          <strong>${escapeHtml(title)}</strong>
+          <div class="muted">${escapeHtml(details)}</div>
+          ${job.error
+            ? `<div class="queue-error">${escapeHtml(job.error)}</div>`
+            : ""}
+        </div>`;
+      }).join("");
+    } catch (error) {
+      queueBox.textContent = "Queue unavailable: " + error.message;
+    }
+  }
+
+  loadSettings();
+  urlInput.addEventListener("input", () => {
+    updateCommand();
+    saveSettings();
+  });
+  modeInput.addEventListener("change", () => {
+    updateCommand();
+    saveSettings();
+  });
+  qualityInput.addEventListener("change", () => {
+    updateCommand();
+    saveSettings();
+  });
 
   updateCommand();
+  refreshQueue();
+  setInterval(refreshQueue, 2000);
 </script>
 </body>
 </html>
 """
 
+
 @app.get("/")
 def home():
     return render_template_string(PAGE)
+
 
 @app.post("/<action>")
 def call_api(action):
@@ -233,6 +385,51 @@ def call_api(action):
         return jsonify({
             "error": f"Could not reach yt-dlp API: {exc}"
         }), 502
+
+
+@app.get("/queue")
+def get_queue():
+    try:
+        response = requests.get(f"{API}/queue", timeout=10)
+        return (
+            response.content,
+            response.status_code,
+            {
+                "Content-Type": response.headers.get(
+                    "Content-Type",
+                    "application/json",
+                )
+            },
+        )
+    except requests.RequestException as exc:
+        return jsonify({
+            "error": f"Could not reach yt-dlp API: {exc}"
+        }), 502
+
+
+@app.post("/queue")
+def enqueue():
+    try:
+        response = requests.post(
+            f"{API}/queue",
+            json=request.get_json(),
+            timeout=10,
+        )
+        return (
+            response.content,
+            response.status_code,
+            {
+                "Content-Type": response.headers.get(
+                    "Content-Type",
+                    "application/json",
+                )
+            },
+        )
+    except requests.RequestException as exc:
+        return jsonify({
+            "error": f"Could not reach yt-dlp API: {exc}"
+        }), 502
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=8080)
