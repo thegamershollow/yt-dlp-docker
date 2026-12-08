@@ -1,0 +1,23 @@
+services:
+  yt-dlp-api:
+    build:
+      context: .
+    user: "1000:1000"
+    ports:
+      - "127.0.0.1:4040:8000"
+    volumes:
+      - /srv/server/samba/media/YT\ Rips:/downloads
+      - /srv/server/yt-dlp-api/config:/config
+    restart: unless-stopped
+
+  yt-dlp-webui:
+    build:
+      context: ./webui
+    user: "1000:1000"
+    ports:
+      - "127.0.0.1:4545:8080"
+    environment:
+      YT_DLP_API: http://yt-dlp-api:8000
+    depends_on:
+      - yt-dlp-api
+    restart: unless-stopped

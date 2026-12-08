@@ -1,2 +1,2 @@
 # yt-dlp-docker
-A docker container for a self hosted yt-dlp instance
+This is a docker config for a yt-dlp api and webui
