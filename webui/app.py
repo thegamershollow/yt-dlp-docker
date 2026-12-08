@@ -1,14 +1,22 @@
+"""Web UI for the yt-dlp API.
+
+Serves one page and a thin proxy to the API, so the browser never talks to
+the API container directly.
+"""
+
 import os
+from urllib.parse import quote
 
 import requests
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, Response, jsonify, request, stream_with_context
 
+API = os.getenv("YT_DLP_API", "http://yt-dlp-api:8000").rstrip("/")
 
 app = Flask(__name__)
-API = os.getenv("YT_DLP_API", "http://yt-dlp-api:8000")
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024  # requests are tiny JSON bodies
+http = requests.Session()  # reuse connections to the API
 
-PAGE = """
-<!doctype html>
+PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -27,7 +35,9 @@ PAGE = """
     main { max-width: 760px; margin: auto; }
     h1 { margin: 0 0 8px; font-size: 30px; }
     h2 { margin: 0 0 8px; font-size: 21px; }
+    a { color: #69d6b2; }
     .muted { color: #9aa5bc; }
+    .small { font-size: 13px; }
     .card {
       margin-top: 22px;
       padding: 22px;
@@ -78,10 +88,8 @@ PAGE = """
       font-weight: 700;
       cursor: pointer;
     }
-    button.secondary {
-      color: #e8ecf5;
-      background: #28334b;
-    }
+    button.secondary { color: #e8ecf5; background: #28334b; }
+    button:disabled { opacity: .5; cursor: progress; }
     pre {
       white-space: pre-wrap;
       overflow-wrap: anywhere;
@@ -98,16 +106,21 @@ PAGE = """
       overflow-wrap: anywhere;
       cursor: pointer;
     }
+    .queue-item:focus-visible { outline: 2px solid #69d6b2; }
     .queue-item.selected { border-color: #69d6b2; }
     .queue-status {
       float: right;
+      margin-left: 10px;
       color: #69d6b2;
       text-transform: capitalize;
     }
+    .queue-status.failed { color: #ff9c9c; }
+    .queue-status.queued { color: #9aa5bc; }
     .queue-error { color: #ff9c9c; margin-top: 6px; }
+    .queue-progress { margin-top: 6px; color: #b9e8d7; }
 
-    .terminal-card { padding: 0; overflow: hidden; }
-    .terminal-card details summary {
+    details.card { padding: 0; overflow: hidden; }
+    details.card summary {
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -117,19 +130,16 @@ PAGE = """
       cursor: pointer;
       list-style: none;
     }
-    .terminal-card details summary::-webkit-details-marker { display: none; }
-    .terminal-card details summary::before {
-      content: "▶";
-      color: #69d6b2;
-      font-size: 12px;
-    }
-    .terminal-card details[open] summary::before { content: "▼"; }
+    details.card summary::-webkit-details-marker { display: none; }
+    details.card summary::before { content: "▶"; color: #69d6b2; font-size: 12px; }
+    details.card[open] summary::before { content: "▼"; }
+    details.card .body { padding: 0 22px 18px; }
     .terminal-status {
       color: #69d6b2;
       font: 13px ui-monospace, SFMono-Regular, Consolas, monospace;
       text-align: right;
     }
-    .terminal-card pre {
+    #console-output {
       min-height: 150px;
       max-height: 360px;
       margin: 0;
@@ -141,11 +151,13 @@ PAGE = """
       font: 13px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
       text-shadow: 0 0 5px rgb(57 255 112 / 25%);
     }
+    .history-item { padding: 10px 0; border-top: 1px solid #28334b; overflow-wrap: anywhere; }
     @media (max-width: 560px) {
       .row { grid-template-columns: 1fr; }
       .card { padding: 16px; }
-      .terminal-card { padding: 0; }
-      .terminal-card details summary { padding: 14px 16px; }
+      details.card { padding: 0; }
+      details.card summary { padding: 14px 16px; }
+      details.card .body { padding: 0 16px 14px; }
     }
   </style>
 </head>
@@ -178,7 +190,19 @@ PAGE = """
           <option value="480">Up to 480p</option>
         </select>
       </div>
+
+      <div>
+        <label for="audio-bitrate" id="audio-bitrate-label">Audio bitrate</label>
+        <select id="audio-bitrate">
+          <option value="best">Keep source audio</option>
+          <option value="320">320 kbps</option>
+          <option value="256">256 kbps</option>
+          <option value="192">192 kbps</option>
+          <option value="128">128 kbps</option>
+        </select>
+      </div>
     </div>
+    <div class="muted small" id="audio-bitrate-hint"></div>
 
     <div class="check-row">
       <input id="embed-thumbnail" type="checkbox">
@@ -186,11 +210,11 @@ PAGE = """
     </div>
 
     <div class="check-row">
-      <input id="embed-chapters" type="checkbox">
-      <label for="embed-chapters">Embed chapters and metadata</label>
+      <input id="embed-metadata" type="checkbox">
+      <label for="embed-metadata">Embed chapters and metadata</label>
     </div>
 
-    <label for="sponsorblock-categories">SponsorBlock categories</label>
+    <label for="sponsorblock-categories">SponsorBlock categories (YouTube only)</label>
     <select id="sponsorblock-categories" multiple>
       <option value="sponsor">Sponsor</option>
       <option value="selfpromo">Self-promotion</option>
@@ -201,428 +225,544 @@ PAGE = """
       <option value="music_offtopic">Off-topic music</option>
       <option value="filler">Filler</option>
     </select>
-    <div class="muted">
-      Use Ctrl-click (Windows/Linux) or Command-click (Mac) to select multiple.
+    <div class="muted small">
+      Ctrl-click (Windows/Linux) or Command-click (Mac) to select several.
+      Selected sections are marked as chapters unless removal is checked.
     </div>
 
     <div class="check-row">
-      <input id="sponsorblock-remove" type="checkbox">
-      <label for="sponsorblock-remove">
-        Remove selected sections when possible
-      </label>
+      <input id="remove-sponsorblock" type="checkbox">
+      <label for="remove-sponsorblock">Remove selected sections</label>
     </div>
 
-    <label for="command">Command preview</label>
+    <label>Equivalent command (illustrative)</label>
     <pre id="command"></pre>
-    <button type="button" class="secondary" onclick="copyCommand()">
-      Copy command
-    </button>
-    <button type="button" onclick="downloadMedia()">Add to queue</button>
-    <button type="button" class="secondary" onclick="getMetadata()">
-      Get metadata
-    </button>
-    <pre id="result">Results will appear here.</pre>
+    <button type="button" class="secondary" id="copy-btn">Copy command</button>
+    <button type="button" id="queue-btn">Add to queue</button>
+    <button type="button" class="secondary" id="metadata-btn">Get metadata</button>
+    <pre id="result" role="status">Results will appear here.</pre>
   </section>
 
   <section class="card">
     <h2>Shared download queue</h2>
     <div class="muted">
-      Click a job to view its console output below. Updates are shared across clients.
+      Click a job to view its console output. Updates are shared across clients.
     </div>
     <div id="queue">Loading queue…</div>
   </section>
 
-  <section class="card terminal-card">
-    <details id="console-details">
-      <summary>
-        <span>Download console</span>
-        <span id="console-status" class="terminal-status">Waiting…</span>
-      </summary>
-      <pre id="console-output" role="log" aria-live="polite">No output yet.</pre>
-    </details>
-  </section>
+  <details class="card" id="console-details">
+    <summary>
+      <span>Download console</span>
+      <span id="console-status" class="terminal-status">Waiting…</span>
+    </summary>
+    <pre id="console-output" role="log" aria-live="polite">No output yet.</pre>
+  </details>
+
+  <details class="card" id="history-details">
+    <summary><span>Recent downloads</span><span id="history-status" class="terminal-status"></span></summary>
+    <div class="body" id="history">Loading…</div>
+  </details>
 </main>
 
 <script>
-  const urlInput = document.getElementById("url");
-  const modeInput = document.getElementById("mode");
-  const qualityInput = document.getElementById("quality");
-  const qualityBox = document.getElementById("quality-box");
-  const commandBox = document.getElementById("command");
-  const resultBox = document.getElementById("result");
-  const queueBox = document.getElementById("queue");
-  const consoleStatus = document.getElementById("console-status");
-  const consoleOutput = document.getElementById("console-output");
-  const embedThumbnailInput = document.getElementById("embed-thumbnail");
-  const embedChaptersInput = document.getElementById("embed-chapters");
-  const sponsorblockCategoriesInput =
-    document.getElementById("sponsorblock-categories");
-  const sponsorblockRemoveInput =
-    document.getElementById("sponsorblock-remove");
+  const $ = id => document.getElementById(id);
+  const els = {
+    url: $("url"), mode: $("mode"), quality: $("quality"),
+    qualityBox: $("quality-box"), bitrate: $("audio-bitrate"),
+    bitrateLabel: $("audio-bitrate-label"), bitrateHint: $("audio-bitrate-hint"),
+    thumbnail: $("embed-thumbnail"), metadata: $("embed-metadata"),
+    categories: $("sponsorblock-categories"), remove: $("remove-sponsorblock"),
+    command: $("command"), result: $("result"), queue: $("queue"),
+    queueBtn: $("queue-btn"), metadataBtn: $("metadata-btn"),
+    consoleDetails: $("console-details"), consoleStatus: $("console-status"),
+    consoleOutput: $("console-output"),
+    historyDetails: $("history-details"), history: $("history"),
+    historyStatus: $("history-status")
+  };
+  const formInputs = [
+    els.url, els.mode, els.quality, els.bitrate, els.thumbnail,
+    els.metadata, els.categories, els.remove
+  ];
 
-  let selectedJobId = null;
-  let latestJobs = [];
+  const state = {
+    jobs: [], selectedJobId: null, queueJson: "", completed: -1,
+    failures: 0, timer: null
+  };
+
+  /* ---------- helpers ---------- */
 
   function shellQuote(value) {
-    return "'" + String(value).replaceAll("'", "'\\\\''") + "'";
+    value = String(value);
+    return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value)
+      ? value
+      : "'" + value.replaceAll("'", "'\\''") + "'";
   }
 
-  function selectedSponsorblockCategories() {
-    return Array.from(
-      sponsorblockCategoriesInput.selectedOptions,
-      option => option.value
-    );
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, ch => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[ch]);
   }
 
-  function currentOptions() {
+  function formatDuration(seconds) {
+    if (!Number.isFinite(seconds)) return "";
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = Math.floor(seconds % 60);
+    const pad = n => String(n).padStart(2, "0");
+    return h ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  }
+
+  function errorText(data) {
+    const detail = data && (data.detail ?? data.error);
+    if (Array.isArray(detail)) {
+      return detail.map(e => `${(e.loc || []).slice(1).join(".")}: ${e.msg}`).join("; ");
+    }
+    return typeof detail === "string" ? detail : "";
+  }
+
+  async function api(path, options = {}) {
+    const response = await fetch(path, options);
+    let data = null;
+    try { data = await response.json(); } catch (_) { /* not JSON */ }
+    if (!response.ok) {
+      throw new Error(errorText(data) || `HTTP ${response.status}`);
+    }
+    return data;
+  }
+
+  function fileLink(name, label) {
+    return `<a href="/files/${encodeURIComponent(name)}" download>${escapeHtml(label || name)}</a>`;
+  }
+
+  /* ---------- form state ---------- */
+
+  function selectedCategories() {
+    return Array.from(els.categories.selectedOptions, o => o.value);
+  }
+
+  function currentRequest() {
     return {
-      embed_thumbnail: embedThumbnailInput.checked,
-      embed_chapters: embedChaptersInput.checked,
-      sponsorblock_categories: selectedSponsorblockCategories(),
-      sponsorblock_remove: sponsorblockRemoveInput.checked
+      url: els.url.value.trim(),
+      mode: els.mode.value,
+      quality: els.quality.value,
+      audio_bitrate: els.bitrate.value,
+      embed_thumbnail: els.thumbnail.checked,
+      embed_metadata: els.metadata.checked,
+      sponsorblock_categories: selectedCategories(),
+      remove_sponsorblock_sections: els.remove.checked
     };
   }
 
+  function updateModeUI() {
+    const audio = els.mode.value === "audio";
+    els.qualityBox.style.display = audio ? "none" : "";
+    els.bitrateLabel.textContent = audio ? "MP3 bitrate" : "Audio bitrate";
+    els.bitrate.options[0].textContent =
+      audio ? "Default (192 kbps)" : "Keep source audio";
+    els.bitrateHint.textContent = audio
+      ? ""
+      : "Re-encoding audio to AAC saves the video as MP4. It only applies " +
+        "when the site serves video and audio separately.";
+  }
+
   function updateCommand() {
-    const url = urlInput.value.trim() || "URL";
-    const options = currentOptions();
-    const args = ["yt-dlp"];
+    const r = currentRequest();
+    const args = ["yt-dlp", "--no-playlist"];
 
-    if (modeInput.value === "audio") {
-      args.push("-x", "--audio-format", "mp3", "--audio-quality", "192K");
+    if (r.mode === "audio") {
+      const kbps = r.audio_bitrate === "best" ? "192" : r.audio_bitrate;
+      args.push("-x", "--audio-format", "mp3", "--audio-quality", kbps + "K");
     } else {
-      const quality = qualityInput.value;
-      const format = quality === "best"
+      const q = r.quality;
+      args.push("-f", q === "best"
         ? "bv*+ba/b"
-        : "bv*[height<=" + quality + "]+ba/b[height<=" + quality + "]/b";
-
-      args.push("-f", format);
+        : `bv*[height<=${q}]+ba/b[height<=${q}]/b`);
+      if (r.audio_bitrate !== "best") {
+        args.push("--merge-output-format", "mp4",
+          "--postprocessor-args", `Merger:-c:a aac -b:a ${r.audio_bitrate}k`);
+      }
     }
 
-    if (options.embed_thumbnail) args.push("--embed-thumbnail");
-    if (options.embed_chapters) args.push("--embed-metadata");
-
-    if (options.sponsorblock_categories.length) {
+    if (r.embed_thumbnail) args.push("--embed-thumbnail");
+    if (r.embed_metadata) args.push("--embed-metadata", "--embed-chapters");
+    if (r.sponsorblock_categories.length) {
       args.push(
-        options.sponsorblock_remove
-          ? "--sponsorblock-remove"
-          : "--sponsorblock-mark",
-        options.sponsorblock_categories.join(",")
+        r.remove_sponsorblock_sections ? "--sponsorblock-remove" : "--sponsorblock-mark",
+        r.sponsorblock_categories.join(",")
       );
     }
 
-    args.push(url);
-    commandBox.textContent = args.map(shellQuote).join(" ");
-    qualityBox.style.display = modeInput.value === "audio" ? "none" : "";
+    args.push(r.url || "URL");
+    els.command.textContent = args.map(shellQuote).join(" ");
   }
 
   function saveSettings() {
-    localStorage.setItem("yt-dlp-settings", JSON.stringify({
-      url: urlInput.value,
-      mode: modeInput.value,
-      quality: qualityInput.value,
-      ...currentOptions()
-    }));
+    try {
+      localStorage.setItem("yt-dlp-settings", JSON.stringify(currentRequest()));
+    } catch (_) { /* storage unavailable */ }
   }
 
   function loadSettings() {
     try {
-      const settings = JSON.parse(
-        localStorage.getItem("yt-dlp-settings") || "{}"
+      const s = JSON.parse(localStorage.getItem("yt-dlp-settings") || "{}");
+      if (s.url) els.url.value = s.url;
+      if (s.mode) els.mode.value = s.mode;
+      if (s.quality) els.quality.value = s.quality;
+      if (s.audio_bitrate) els.bitrate.value = s.audio_bitrate;
+      // Older versions stored these under different names.
+      els.thumbnail.checked = Boolean(s.embed_thumbnail);
+      els.metadata.checked = Boolean(s.embed_metadata ?? s.embed_chapters);
+      els.remove.checked = Boolean(
+        s.remove_sponsorblock_sections ?? s.sponsorblock_remove
       );
-
-      if (settings.url) urlInput.value = settings.url;
-      if (settings.mode) modeInput.value = settings.mode;
-      if (settings.quality) qualityInput.value = settings.quality;
-
-      embedThumbnailInput.checked = Boolean(settings.embed_thumbnail);
-      embedChaptersInput.checked = Boolean(settings.embed_chapters);
-      sponsorblockRemoveInput.checked = Boolean(settings.sponsorblock_remove);
-
-      if (Array.isArray(settings.sponsorblock_categories)) {
-        for (const option of sponsorblockCategoriesInput.options) {
-          option.selected =
-            settings.sponsorblock_categories.includes(option.value);
+      if (Array.isArray(s.sponsorblock_categories)) {
+        for (const o of els.categories.options) {
+          o.selected = s.sponsorblock_categories.includes(o.value);
         }
       }
-    } catch (_) {
-      // Ignore malformed local settings.
-    }
+    } catch (_) { /* ignore malformed settings */ }
   }
 
-  function escapeHtml(value) {
-    return String(value).replace(/[&<>"']/g, char => ({
-      "&": "&amp;",
-      "<": "&lt;",
-      ">": "&gt;",
-      '"': "&quot;",
-      "'": "&#39;"
-    })[char]);
+  /* ---------- actions ---------- */
+
+  function setBusy(busy) {
+    els.queueBtn.disabled = els.metadataBtn.disabled = busy;
   }
 
-  function jobTitle(job) {
-    const jobRequest = job.request || {};
-    return job.result?.title || jobRequest.url || job.job_id || "Download";
+  function requireUrl() {
+    if (els.url.checkValidity() && els.url.value.trim()) return true;
+    els.url.reportValidity();
+    els.result.textContent = "Enter a valid http(s) URL first.";
+    return false;
   }
 
-  function renderConsole(job) {
-    if (!job) {
-      consoleStatus.textContent = "Waiting…";
-      consoleOutput.textContent = "No output yet.";
-      return;
-    }
-
-    consoleStatus.textContent =
-      `${job.status || "unknown"} — ${jobTitle(job)}`;
-
-    const log = job.log;
-    if (Array.isArray(log) && log.length) {
-      consoleOutput.textContent = log.join("\\n");
-    } else if (typeof log === "string" && log.length) {
-      consoleOutput.textContent = log;
-    } else if (job.error) {
-      consoleOutput.textContent = String(job.error);
-    } else {
-      consoleOutput.textContent =
-        "Waiting for console output from the API…";
-    }
-
-    consoleOutput.scrollTop = consoleOutput.scrollHeight;
-  }
-
-  function renderQueue(jobs) {
-    if (!jobs.length) {
-      queueBox.textContent = "No queued or recent jobs.";
-      return;
-    }
-
-    queueBox.innerHTML = jobs.map(job => {
-      const jobRequest = job.request || {};
-      const details = [
-        jobRequest.mode,
-        jobRequest.mode === "video" ? jobRequest.quality : null
-      ].filter(Boolean).join(" · ");
-
-      return `<div class="queue-item ${
-        job.job_id === selectedJobId ? "selected" : ""
-      }" data-job-id="${escapeHtml(job.job_id || "")}">
-        <span class="queue-status">${escapeHtml(job.status || "unknown")}</span>
-        <strong>${escapeHtml(jobTitle(job))}</strong>
-        <div class="muted">${escapeHtml(details)}</div>
-        ${job.error
-          ? `<div class="queue-error">${escapeHtml(job.error)}</div>`
-          : ""}
-      </div>`;
-    }).join("");
-
-    queueBox.querySelectorAll(".queue-item").forEach(item => {
-      item.addEventListener("click", () => {
-        selectedJobId = item.dataset.jobId;
-        const job = latestJobs.find(entry => entry.job_id === selectedJobId);
-        renderQueue(latestJobs);
-        renderConsole(job);
-        document.getElementById("console-details").open = true;
-      });
+  async function post(path, body) {
+    return api(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
     });
   }
 
-  async function submit(path) {
-    const url = urlInput.value.trim();
-
-    if (!url) {
-      resultBox.textContent = "Enter a URL first.";
-      return;
-    }
-
-    resultBox.textContent = "Working…";
-
+  async function addToQueue() {
+    if (!requireUrl()) return;
+    saveSettings();
+    setBusy(true);
+    els.result.textContent = "Adding to shared queue…";
     try {
-      const response = await fetch(path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url,
-          mode: modeInput.value,
-          quality: qualityInput.value,
-          ...currentOptions()
-        })
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.detail || data.error || "Request failed");
-      }
-
-      resultBox.textContent = JSON.stringify(data, null, 2);
+      const data = await post("/queue", currentRequest());
+      state.selectedJobId = data.job_id;
+      els.result.textContent = `Queued job ${data.job_id}`;
+      els.consoleDetails.open = true;
+      refresh();
     } catch (error) {
-      resultBox.textContent = "Request failed: " + error.message;
+      els.result.textContent = "Could not queue: " + error.message;
+    } finally {
+      setBusy(false);
     }
   }
 
-  async function downloadMedia() {
-    const url = urlInput.value.trim();
-
-    if (!url) {
-      resultBox.textContent = "Enter a URL first.";
-      return;
-    }
-
+  async function getMetadata() {
+    if (!requireUrl()) return;
     saveSettings();
-    resultBox.textContent = "Adding to shared queue…";
-
+    setBusy(true);
+    els.result.textContent = "Looking up…";
     try {
-      const response = await fetch("/queue", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url,
-          mode: modeInput.value,
-          quality: qualityInput.value,
-          ...currentOptions()
-        })
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.detail || data.error || "Could not enqueue job");
-      }
-
-      selectedJobId = data.job_id;
-      resultBox.textContent = `Queued job ${data.job_id}`;
-      document.getElementById("console-details").open = true;
-      refreshQueue();
+      const d = await post("/metadata", currentRequest());
+      els.result.textContent = [
+        d.title || d.id,
+        [d.uploader, formatDuration(d.duration)].filter(Boolean).join(" · "),
+        d.webpage_url
+      ].filter(Boolean).join("\n");
     } catch (error) {
-      resultBox.textContent = "Request failed: " + error.message;
+      els.result.textContent = "Lookup failed: " + error.message;
+    } finally {
+      setBusy(false);
     }
-  }
-
-  function getMetadata() {
-    saveSettings();
-    submit("/metadata");
   }
 
   async function copyCommand() {
     try {
-      await navigator.clipboard.writeText(commandBox.textContent);
-      resultBox.textContent = "Command copied.";
+      await navigator.clipboard.writeText(els.command.textContent);
+      els.result.textContent = "Command copied.";
     } catch (_) {
-      resultBox.textContent = "Could not copy command.";
+      els.result.textContent = "Could not copy (clipboard needs HTTPS or localhost).";
     }
   }
 
-  async function refreshQueue() {
+  /* ---------- queue, console, history ---------- */
+
+  function jobTitle(job) {
+    return job.result?.title || job.request?.url || job.job_id;
+  }
+
+  function renderQueue() {
+    if (!state.jobs.length) {
+      els.queue.textContent = "No queued or recent jobs.";
+      return;
+    }
+    els.queue.innerHTML = state.jobs.map(job => {
+      const r = job.request || {};
+      const details = [r.mode, r.mode === "video" ? r.quality : null]
+        .filter(Boolean).join(" · ");
+      const file = job.result?.file;
+      return `<div class="queue-item ${job.job_id === state.selectedJobId ? "selected" : ""}"
+          tabindex="0" data-job-id="${escapeHtml(job.job_id)}">
+        <span class="queue-status ${escapeHtml(job.status)}">${escapeHtml(job.status)}</span>
+        <strong>${escapeHtml(jobTitle(job))}</strong>
+        <div class="muted">${escapeHtml(details)}</div>
+        ${job.progress ? `<div class="queue-progress">${escapeHtml(job.progress)}</div>` : ""}
+        ${file ? `<div>${fileLink(file, "Download " + file)}</div>` : ""}
+        ${job.error ? `<div class="queue-error">${escapeHtml(job.error)}</div>` : ""}
+      </div>`;
+    }).join("");
+  }
+
+  function selectedJob() {
+    return state.jobs.find(j => j.job_id === state.selectedJobId);
+  }
+
+  async function refreshConsole() {
+    const job = selectedJob();
+    if (!job) {
+      els.consoleStatus.textContent = "Waiting…";
+      els.consoleOutput.textContent = "No output yet.";
+      return;
+    }
+    els.consoleStatus.textContent = `${job.status} — ${jobTitle(job)}`;
+    if (!els.consoleDetails.open) return;  // only fetch logs when visible
+
+    const full = await api("/queue/" + encodeURIComponent(job.job_id));
+    const pre = els.consoleOutput;
+    const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    pre.textContent = (full.log || []).join("\n") +
+      (full.progress ? "\n" + full.progress : "");
+    if (atBottom) pre.scrollTop = pre.scrollHeight;
+  }
+
+  async function refreshHistory() {
     try {
-      const response = await fetch("/queue");
-      const jobs = await response.json();
+      const rows = await api("/history?limit=50");
+      els.historyStatus.textContent = rows.length ? `${rows.length} shown` : "";
+      els.history.innerHTML = rows.length ? rows.map(row => `
+        <div class="history-item">
+          <strong>${escapeHtml(row.title || row.id || row.url)}</strong>
+          <div class="muted small">
+            ${escapeHtml(new Date(row.downloaded_at).toLocaleString())}
+            · ${escapeHtml([row.mode, row.quality].filter(Boolean).join(" "))}
+          </div>
+          ${row.file ? `<div>${fileLink(row.file)}</div>` : ""}
+        </div>`).join("") : "No downloads yet.";
+    } catch (error) {
+      els.history.textContent = "History unavailable: " + error.message;
+    }
+  }
 
-      if (!response.ok) throw new Error("Could not load queue");
-      if (!Array.isArray(jobs)) throw new Error("Unexpected queue response");
+  function schedule() {
+    clearTimeout(state.timer);
+    const active = state.jobs.some(j => ["queued", "processing"].includes(j.status));
+    const base = document.hidden ? 15000 : active ? 1500 : 5000;
+    state.timer = setTimeout(refresh, Math.min(base * (1 + state.failures), 30000));
+  }
 
-      latestJobs = jobs;
+  async function refresh() {
+    try {
+      const jobs = (await api("/queue")).reverse();  // newest first
+      state.failures = 0;
+      state.jobs = jobs;
 
-      if (!selectedJobId || !jobs.some(job => job.job_id === selectedJobId)) {
-        const activeJob = [...jobs].reverse().find(job =>
-          ["processing", "downloading"].includes(
-            String(job.status || "").toLowerCase()
-          )
-        );
-        selectedJobId = activeJob?.job_id || jobs.at(-1)?.job_id || null;
+      if (!jobs.some(j => j.job_id === state.selectedJobId)) {
+        state.selectedJobId =
+          (jobs.find(j => j.status === "processing") || jobs[0])?.job_id || null;
       }
 
-      renderQueue(jobs);
-      renderConsole(jobs.find(job => job.job_id === selectedJobId));
+      const json = JSON.stringify(jobs) + state.selectedJobId;
+      if (json !== state.queueJson) {
+        state.queueJson = json;
+        renderQueue();
+      }
+
+      const completed = jobs.filter(j => j.status === "completed").length;
+      if (state.completed !== completed) {
+        state.completed = completed;
+        if (els.historyDetails.open) refreshHistory();
+      }
+
+      await refreshConsole();
     } catch (error) {
-      queueBox.textContent = "Queue unavailable: " + error.message;
-      consoleStatus.textContent = "Console unavailable.";
+      state.failures += 1;
+      els.queue.textContent = "Queue unavailable: " + error.message;
+      els.consoleStatus.textContent = "Console unavailable";
     }
+    schedule();
   }
 
-  loadSettings();
+  function selectJob(item) {
+    state.selectedJobId = item.dataset.jobId;
+    state.queueJson = "";
+    els.consoleDetails.open = true;
+    refresh();
+  }
 
-  [
-    urlInput,
-    modeInput,
-    qualityInput,
-    embedThumbnailInput,
-    embedChaptersInput,
-    sponsorblockCategoriesInput,
-    sponsorblockRemoveInput
-  ].forEach(input => {
-    input.addEventListener("input", () => {
-      updateCommand();
-      saveSettings();
-    });
-    input.addEventListener("change", () => {
-      updateCommand();
-      saveSettings();
-    });
+  /* ---------- wiring ---------- */
+
+  loadSettings();
+  updateModeUI();
+  updateCommand();
+
+  for (const input of formInputs) {
+    input.addEventListener("input", () => { updateModeUI(); updateCommand(); saveSettings(); });
+    input.addEventListener("change", () => { updateModeUI(); updateCommand(); saveSettings(); });
+  }
+  els.queueBtn.addEventListener("click", addToQueue);
+  els.metadataBtn.addEventListener("click", getMetadata);
+  $("copy-btn").addEventListener("click", copyCommand);
+
+  els.queue.addEventListener("click", event => {
+    if (event.target.closest("a")) return;  // let download links work
+    const item = event.target.closest(".queue-item");
+    if (item) selectJob(item);
+  });
+  els.queue.addEventListener("keydown", event => {
+    if (event.key !== "Enter") return;
+    const item = event.target.closest(".queue-item");
+    if (item) selectJob(item);
+  });
+  els.consoleDetails.addEventListener("toggle", () => {
+    if (els.consoleDetails.open) refreshConsole().catch(() => {});
+  });
+  els.historyDetails.addEventListener("toggle", () => {
+    if (els.historyDetails.open) refreshHistory();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refresh();
   });
 
-  updateCommand();
-  refreshQueue();
-  setInterval(refreshQueue, 1500);
+  refresh();
 </script>
 </body>
 </html>
 """
 
 
+def json_error(exc: requests.RequestException):
+    app.logger.warning("yt-dlp API unreachable: %s", exc)
+    return jsonify({"error": "Could not reach the yt-dlp API"}), 502
+
+
+def forward(method: str, path: str, *, timeout, **kwargs):
+    """Relay a small JSON request to the API and return its response."""
+    try:
+        upstream = http.request(method, f"{API}{path}", timeout=timeout, **kwargs)
+    except requests.RequestException as exc:
+        return json_error(exc)
+    return Response(
+        upstream.content,
+        status=upstream.status_code,
+        content_type=upstream.headers.get("Content-Type", "application/json"),
+    )
+
+
 @app.get("/")
 def home():
-    return render_template_string(PAGE)
-
-
-def proxy_response(response):
-    return (
-        response.content,
-        response.status_code,
-        {
-            "Content-Type": response.headers.get(
-                "Content-Type",
-                "application/json",
-            )
+    # Served as a plain string: no per-request template rendering, and the
+    # page's own braces can never be mistaken for template syntax.
+    return Response(
+        PAGE,
+        mimetype="text/html",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": (
+                "default-src 'none'; script-src 'unsafe-inline'; "
+                "style-src 'unsafe-inline'; connect-src 'self'; "
+                "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            ),
         },
     )
 
 
-@app.post("/<action>")
-def call_api(action):
-    if action not in ("metadata", "download"):
-        return jsonify({"error": "Unknown action"}), 404
+@app.get("/healthz")
+def healthz():
+    return {"status": "ok"}
 
-    try:
-        response = requests.post(
-            f"{API}/{action}",
-            json=request.get_json(silent=True) or {},
-            timeout=(5, 3600),
-        )
-        return proxy_response(response)
-    except requests.RequestException as exc:
-        return jsonify({"error": f"Could not reach yt-dlp API: {exc}"}), 502
+
+@app.post("/metadata")
+def metadata():
+    return forward(
+        "POST", "/metadata",
+        json=request.get_json(silent=True) or {}, timeout=(5, 120),
+    )
 
 
 @app.get("/queue")
 def get_queue():
-    try:
-        return proxy_response(requests.get(f"{API}/queue", timeout=10))
-    except requests.RequestException as exc:
-        return jsonify({"error": f"Could not reach yt-dlp API: {exc}"}), 502
+    return forward("GET", "/queue", timeout=10)
 
 
 @app.post("/queue")
 def enqueue():
+    return forward(
+        "POST", "/queue",
+        json=request.get_json(silent=True) or {}, timeout=10,
+    )
+
+
+@app.get("/queue/<job_id>")
+def get_job(job_id):
+    return forward("GET", f"/queue/{quote(job_id, safe='')}", timeout=10)
+
+
+@app.get("/history")
+def get_history():
+    return forward("GET", "/history", params=request.args, timeout=10)
+
+
+PASS_HEADERS = (
+    "Content-Type", "Content-Length", "Content-Range",
+    "Accept-Ranges", "Content-Disposition", "Last-Modified", "ETag",
+)
+
+
+@app.get("/files/<filename>")
+def get_file(filename):
+    """Stream a finished file through, without buffering it in memory."""
+    headers = {"Accept-Encoding": "identity"}
+    if "Range" in request.headers:
+        headers["Range"] = request.headers["Range"]
+
     try:
-        response = requests.post(
-            f"{API}/queue",
-            json=request.get_json(silent=True) or {},
-            timeout=10,
+        upstream = http.get(
+            f"{API}/files/{quote(filename, safe='')}",
+            headers=headers, stream=True, timeout=(5, 60),
         )
-        return proxy_response(response)
     except requests.RequestException as exc:
-        return jsonify({"error": f"Could not reach yt-dlp API: {exc}"}), 502
+        return json_error(exc)
+
+    if upstream.status_code not in (200, 206):
+        try:
+            return Response(
+                upstream.content,
+                status=upstream.status_code,
+                content_type=upstream.headers.get("Content-Type", "application/json"),
+            )
+        finally:
+            upstream.close()
+
+    def generate():
+        try:
+            yield from upstream.iter_content(chunk_size=1 << 20)
+        finally:
+            upstream.close()
+
+    return Response(
+        stream_with_context(generate()),
+        status=upstream.status_code,
+        headers={h: upstream.headers[h] for h in PASS_HEADERS if h in upstream.headers},
+    )
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # local development only; containers use waitress
     app.run(host="0.0.0.0", port=8080)
