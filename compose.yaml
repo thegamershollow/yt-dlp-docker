@@ -16,7 +16,6 @@ services:
       - "/srv/server/yt-dlp-api/config:/config"
       - "/srv/server/yt-dlp-api/scratch:/scratch"
     # environment:
-    #   FILENAME_MODE: title        # "Title [id].ext" instead of "id.ext"
     #   CONCURRENT_FRAGMENTS: "4"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
