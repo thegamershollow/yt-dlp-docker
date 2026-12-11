@@ -12,6 +12,10 @@ Endpoints
   PUT  /settings          save default options
   GET  /files/{path}      fetch a finished file from the downloads directory
 
+Playlists are detected automatically: a playlist or channel URL downloads
+every video into its own folder, while a video URL (even one that carries a
+"&list=..." parameter) downloads just that video.
+
 The queue lives in memory and is processed by a single worker, so this must
 run with exactly one uvicorn worker process.
 """
@@ -44,6 +48,8 @@ DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", "/downloads"))
 SCRATCH_DIR = Path(os.getenv("SCRATCH_DIR", "/scratch"))
 
 CONCURRENT_FRAGMENTS = int(os.getenv("CONCURRENT_FRAGMENTS", "4"))
+# Safety cap for playlists and channels; 0 means no limit.
+PLAYLIST_MAX_ITEMS = int(os.getenv("PLAYLIST_MAX_ITEMS", "0"))
 MAX_LOG_LINES = 500
 MAX_FINISHED_JOBS = 50
 
@@ -76,10 +82,6 @@ class Options(BaseModel):
     embed_metadata: bool = False
     sponsorblock_categories: list[Category] = Field(default_factory=list)
     remove_sponsorblock_sections: bool = False
-    # Download every video of a playlist into its own folder. When off, only
-    # the single video (or the first video of a bare playlist) is fetched.
-    playlist: bool = False
-
     @field_validator("sponsorblock_categories")
     @classmethod
     def unique_categories(cls, value: list[str]) -> list[str]:
@@ -244,27 +246,27 @@ def make_ydl_options(
         "quiet": True,
         "noprogress": True,
         "no_warnings": False,
-        "noplaylist": not job.playlist,
+        # A video URL that also names a playlist ("watch?v=..&list=..") means
+        # that one video. A playlist/channel URL is still expanded in full.
+        "noplaylist": True,
         "socket_timeout": 30,
         "color": "no_color",
         "logger": JobLogger(job_id),
     }
 
-    if not job.playlist:
-        options["playlistend"] = 1  # a bare playlist URL must not fetch all
+    if PLAYLIST_MAX_ITEMS > 0:
+        options["playlistend"] = PLAYLIST_MAX_ITEMS
 
     if not download:
         # Metadata lookups need no format selection or post-processing, and
         # must not fail just because a format is unavailable.
         options["skip_download"] = True
         options["ignore_no_formats_error"] = True
-        if job.playlist:
-            options["extract_flat"] = "in_playlist"  # list, don't resolve
+        options["extract_flat"] = "in_playlist"  # list entries, don't resolve
         return options
 
-    if job.playlist:
-        # One unavailable video must not abort the rest of the playlist.
-        options["ignoreerrors"] = "only_download"
+    # One unavailable video must not abort the rest of a playlist.
+    options["ignoreerrors"] = "only_download"
 
     assert workdir is not None
     options["outtmpl"] = str(workdir / "%(id)s.%(ext)s")
@@ -369,14 +371,13 @@ def move_to_downloads(source: Path, info: dict, job: Job) -> str:
     base = f"{safe_name(title)} [{media_id}]" if title else media_id
 
     folder = DOWNLOAD_DIR
-    if job.playlist and info.get("playlist_id"):
+    if info.get("playlist_id") and info.get("playlist_index"):
         folder = DOWNLOAD_DIR / safe_name(
             info.get("playlist_title") or info["playlist_id"], 100
         )
-        index = info.get("playlist_index")
-        if index:
-            total = info.get("n_entries") or info.get("playlist_count") or index
-            base = f"{int(index):0{len(str(total))}d} {base}"
+        index = info["playlist_index"]
+        total = info.get("n_entries") or info.get("playlist_count") or index
+        base = f"{int(index):0{len(str(total))}d} {base}"
 
     folder.mkdir(parents=True, exist_ok=True)
     destination = folder / f"{base}{source.suffix}"
@@ -461,7 +462,7 @@ def process_metadata(job: Job) -> dict:
     if not info:
         raise DownloadFailed("yt-dlp returned no information for this URL")
 
-    if job.playlist and info.get("_type") == "playlist":
+    if info.get("_type") == "playlist":
         entries = [entry for entry in (info.get("entries") or []) if entry]
         return {
             "playlist": True,
@@ -503,9 +504,11 @@ def process(job: Job, download: bool, job_id: str | None = None) -> dict:
             )
 
         files = [entry["file"] for entry in stored]
-        if job.playlist and info and info.get("_type") == "playlist":
+        if info and info.get("_type") == "playlist":
             entries = [entry for entry in (info.get("entries") or [])]
             total = info.get("playlist_count") or len(entries) or len(stored)
+            if PLAYLIST_MAX_ITEMS > 0:
+                total = min(total, PLAYLIST_MAX_ITEMS)  # the rest were never tried
             if len(stored) < total:
                 append_log(
                     job_id,
