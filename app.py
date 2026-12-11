@@ -44,6 +44,8 @@ from yt_dlp.utils import YoutubeDLError, format_bytes, sanitize_filename
 
 HISTORY_FILE = Path(os.getenv("HISTORY_FILE", "/config/download-history.jsonl"))
 SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE", "/config/settings.json"))
+CONFIG_DIR = Path(os.getenv("CONFIG_DIR", "/config"))
+COOKIE_FILE = CONFIG_DIR / "cookie.txt"
 DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", "/downloads"))
 SCRATCH_DIR = Path(os.getenv("SCRATCH_DIR", "/scratch"))
 
@@ -82,6 +84,7 @@ class Options(BaseModel):
     embed_metadata: bool = False
     sponsorblock_categories: list[Category] = Field(default_factory=list)
     remove_sponsorblock_sections: bool = False
+
     @field_validator("sponsorblock_categories")
     @classmethod
     def unique_categories(cls, value: list[str]) -> list[str]:
@@ -155,7 +158,7 @@ class JobLogger:
 
     def __init__(self, job_id: str | None):
         self.job_id = job_id
-        self.errors: list[str] = []  # kept even for jobs without a log
+        self.errors: list[str] = []
 
     def debug(self, message: str):
         append_log(self.job_id, message)
@@ -207,8 +210,6 @@ def progress_hook(job_id: str | None):
                 text += f" at {format_bytes(data['speed'])}/s"
             if data.get("eta") is not None:
                 text += f" (ETA {int(data['eta'])}s)"
-            # Live progress goes on the job, not in the log, so the log is
-            # not flooded with hundreds of near-identical lines.
             update_job(job_id, progress=text)
 
             if percent is not None:
@@ -254,18 +255,19 @@ def make_ydl_options(
         "logger": JobLogger(job_id),
     }
 
+    # Use cookies for metadata and downloads when the file is present.
+    if COOKIE_FILE.is_file():
+        options["cookiefile"] = str(COOKIE_FILE)
+
     if PLAYLIST_MAX_ITEMS > 0:
         options["playlistend"] = PLAYLIST_MAX_ITEMS
 
     if not download:
-        # Metadata lookups need no format selection or post-processing, and
-        # must not fail just because a format is unavailable.
         options["skip_download"] = True
         options["ignore_no_formats_error"] = True
-        options["extract_flat"] = "in_playlist"  # list entries, don't resolve
+        options["extract_flat"] = "in_playlist"
         return options
 
-    # One unavailable video must not abort the rest of a playlist.
     options["ignoreerrors"] = "only_download"
 
     assert workdir is not None
@@ -289,18 +291,11 @@ def make_ydl_options(
     else:
         options["format"] = VIDEO_FORMATS[job.quality]
         if job.audio_bitrate != "best":
-            # Re-encode the audio while yt-dlp merges the separate video and
-            # audio streams. AAC is only valid in MP4/MKV (not WebM), so the
-            # merge container is pinned to MP4. A source that is already one
-            # combined file is never merged, so this has no effect on it.
             options["merge_output_format"] = "mp4"
             options["postprocessor_args"] = {
                 "merger": ["-c:a", "aac", "-b:a", f"{job.audio_bitrate}k"]
             }
 
-    # The CLI-only keys (addmetadata, embedchapters, sponsorblock_*) are
-    # ignored by the Python API, so build the postprocessors the CLI would.
-    # Order matters: SponsorBlock -> ModifyChapters -> metadata -> thumbnail.
     if job.sponsorblock_categories:
         categories = set(job.sponsorblock_categories)
         postprocessors.append(
@@ -361,11 +356,7 @@ def safe_name(value: str, limit: int = 150) -> str:
 
 
 def move_to_downloads(source: Path, info: dict, job: Job) -> str:
-    """Move a finished file into /downloads; return its path relative to it.
-
-    Single video:  VIDEO_TITLE [VIDEO_ID].ext
-    Playlist:      PLAYLIST/VIDEO_NUM VIDEO_TITLE [VIDEO_ID].ext
-    """
+    """Move a finished file into /downloads; return its path relative to it."""
     media_id = safe_name(info.get("id") or source.stem, 80)
     title = info.get("title")
     base = f"{safe_name(title)} [{media_id}]" if title else media_id
@@ -427,11 +418,7 @@ def summarize_info(info: dict, file: str | None) -> dict:
 
 
 class StoreFile(PostProcessor):
-    """Moves every finished video out of scratch the moment it is ready.
-
-    That keeps scratch from filling up on big playlists, and means videos
-    that already finished survive a failure later in the playlist.
-    """
+    """Moves every finished video out of scratch the moment it is ready."""
 
     def __init__(self, downloader, job: Job):
         super().__init__(downloader)
@@ -450,7 +437,9 @@ class StoreFile(PostProcessor):
             self.report_warning("No output file found for this video")
             return [], info
 
-        entry = summarize_info(info, move_to_downloads(Path(filepath), info, self.job))
+        entry = summarize_info(
+            info, move_to_downloads(Path(filepath), info, self.job)
+        )
         self.stored.append(entry)
         record_history(self.job, entry)
         return [], info
@@ -481,8 +470,6 @@ def process(job: Job, download: bool, job_id: str | None = None) -> dict:
     if not download:
         return process_metadata(job)
 
-    # A private directory per job keeps concurrent jobs from colliding and
-    # lets us delete every leftover (.part, thumbnails, ...) in one go.
     workdir = SCRATCH_DIR / (job_id or uuid.uuid4().hex)
     workdir.mkdir(parents=True, exist_ok=True)
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -508,7 +495,7 @@ def process(job: Job, download: bool, job_id: str | None = None) -> dict:
             entries = [entry for entry in (info.get("entries") or [])]
             total = info.get("playlist_count") or len(entries) or len(stored)
             if PLAYLIST_MAX_ITEMS > 0:
-                total = min(total, PLAYLIST_MAX_ITEMS)  # the rest were never tried
+                total = min(total, PLAYLIST_MAX_ITEMS)
             if len(stored) < total:
                 append_log(
                     job_id,
@@ -551,7 +538,7 @@ async def queue_worker():
                 result = await run_in_threadpool(
                     process, Job(**request), True, job_id
                 )
-            except Exception as exc:  # noqa: BLE001 - report any failure
+            except Exception as exc:  # noqa: BLE001
                 append_log(job_id, f"Failed: {exc}")
                 update_job(job_id, status="failed", error=str(exc), progress=None)
             else:
@@ -563,7 +550,6 @@ async def queue_worker():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Nothing can be running yet, so leftovers are from a crashed container.
     if SCRATCH_DIR.is_dir():
         for leftover in SCRATCH_DIR.iterdir():
             if leftover.is_dir():
@@ -651,7 +637,7 @@ def read_saved_settings() -> Options | None:
     try:
         return Options.model_validate_json(SETTINGS_FILE.read_text("utf-8"))
     except (OSError, ValueError):
-        return None  # missing or corrupt: behave as if nothing was saved
+        return None
 
 
 @app.get("/settings")
@@ -669,14 +655,13 @@ def get_settings():
 def put_settings(options: Options):
     SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
     with settings_lock:
-        # Write to a temp file and rename, so a crash can't leave half a file.
         fd, tmp = tempfile.mkstemp(
             dir=SETTINGS_FILE.parent, prefix=".settings-", suffix=".tmp"
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as file:
                 file.write(options.model_dump_json(indent=2))
-            os.chmod(tmp, 0o644)  # mkstemp creates 0600
+            os.chmod(tmp, 0o644)
             os.replace(tmp, SETTINGS_FILE)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
@@ -704,14 +689,13 @@ def history(limit: int = Query(100, ge=1, le=1000)):
         try:
             records.append(json.loads(line))
         except json.JSONDecodeError:
-            continue  # skip a corrupt line instead of failing everything
+            continue
     return records
 
 
 @app.get("/files/{filename:path}")
 def serve_file(filename: str):
-    # Serve only files that really live inside the downloads directory
-    # (playlist videos sit in a subfolder, so the path may contain "/").
+    # Serve only files that really live inside the downloads directory.
     root = DOWNLOAD_DIR.resolve()
     path = (root / filename).resolve()
     if not path.is_relative_to(root):
