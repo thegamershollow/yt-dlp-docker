@@ -173,14 +173,9 @@ PAGE = r"""<!doctype html>
   <section class="card">
     <label for="url">Video or media URL</label>
     <input id="url" type="url" placeholder="https://…" required>
-
-    <div class="check-row">
-      <input id="playlist" type="checkbox">
-      <label for="playlist">Download the entire playlist</label>
-    </div>
     <div class="muted small">
-      Videos are saved in their own folder, numbered in playlist order. When
-      unchecked, only a single video is downloaded, even from a playlist link.
+      Playlist and channel links download every video into a folder of their
+      own. A link to a single video downloads just that video.
     </div>
 
     <div class="row">
@@ -280,7 +275,7 @@ PAGE = r"""<!doctype html>
 <script>
   const $ = id => document.getElementById(id);
   const els = {
-    url: $("url"), playlist: $("playlist"), mode: $("mode"), quality: $("quality"),
+    url: $("url"), mode: $("mode"), quality: $("quality"),
     qualityBox: $("quality-box"), bitrate: $("audio-bitrate"),
     bitrateLabel: $("audio-bitrate-label"), bitrateHint: $("audio-bitrate-hint"),
     thumbnail: $("embed-thumbnail"), metadata: $("embed-metadata"),
@@ -293,7 +288,7 @@ PAGE = r"""<!doctype html>
     historyStatus: $("history-status")
   };
   const formInputs = [
-    els.url, els.playlist, els.mode, els.quality, els.bitrate, els.thumbnail,
+    els.url, els.mode, els.quality, els.bitrate, els.thumbnail,
     els.metadata, els.categories, els.remove
   ];
 
@@ -364,7 +359,6 @@ PAGE = r"""<!doctype html>
   function currentRequest() {
     return {
       url: els.url.value.trim(),
-      playlist: els.playlist.checked,
       mode: els.mode.value,
       quality: els.quality.value,
       audio_bitrate: els.bitrate.value,
@@ -390,12 +384,9 @@ PAGE = r"""<!doctype html>
   function updateCommand() {
     const r = currentRequest();
     const args = ["yt-dlp"];
-    if (r.playlist) {
-      args.push("--yes-playlist", "--ignore-errors", "-o",
-        "%(playlist_title)s/%(playlist_index)s %(title)s [%(id)s].%(ext)s");
-    } else {
-      args.push("--no-playlist", "-o", "%(title)s [%(id)s].%(ext)s");
-    }
+    // Playlist links get a folder and a number; single videos get neither.
+    args.push("--no-playlist", "--ignore-errors", "-o",
+      "%(playlist_title&{}/|)s%(playlist_index&{} |)s%(title)s [%(id)s].%(ext)s");
 
     if (r.mode === "audio") {
       const kbps = r.audio_bitrate === "best" ? "192" : r.audio_bitrate;
@@ -433,7 +424,6 @@ PAGE = r"""<!doctype html>
     if (s.mode) els.mode.value = s.mode;
     if (s.quality) els.quality.value = s.quality;
     if (s.audio_bitrate) els.bitrate.value = s.audio_bitrate;
-    els.playlist.checked = Boolean(s.playlist);
     els.thumbnail.checked = Boolean(s.embed_thumbnail);
     // Older versions stored these under different names.
     els.metadata.checked = Boolean(s.embed_metadata ?? s.embed_chapters);
@@ -553,8 +543,7 @@ PAGE = r"""<!doctype html>
         els.result.textContent = [
           d.title || d.id,
           [d.uploader, formatDuration(d.duration)].filter(Boolean).join(" · "),
-          d.webpage_url,
-          els.playlist.checked ? "(not a playlist: will download as a single video)" : ""
+          d.webpage_url
         ].filter(Boolean).join("\n");
       }
     } catch (error) {
@@ -588,7 +577,7 @@ PAGE = r"""<!doctype html>
       const r = job.request || {};
       const res = job.result || {};
       const details = [
-        r.playlist ? "playlist" : null,
+        res.playlist ? "playlist" : null,
         r.mode,
         r.mode === "video" ? r.quality : null,
         res.playlist
