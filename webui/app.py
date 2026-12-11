@@ -151,6 +151,8 @@ PAGE = r"""<!doctype html>
       font: 13px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
       text-shadow: 0 0 5px rgb(57 255 112 / 25%);
     }
+    .file-list { max-height: 140px; overflow: auto; margin-top: 6px; }
+    .file-list div { padding: 2px 0; }
     .history-item { padding: 10px 0; border-top: 1px solid #28334b; overflow-wrap: anywhere; }
     @media (max-width: 560px) {
       .row { grid-template-columns: 1fr; }
@@ -171,6 +173,15 @@ PAGE = r"""<!doctype html>
   <section class="card">
     <label for="url">Video or media URL</label>
     <input id="url" type="url" placeholder="https://…" required>
+
+    <div class="check-row">
+      <input id="playlist" type="checkbox">
+      <label for="playlist">Download the entire playlist</label>
+    </div>
+    <div class="muted small">
+      Videos are saved in their own folder, numbered in playlist order. When
+      unchecked, only a single video is downloaded, even from a playlist link.
+    </div>
 
     <div class="row">
       <div>
@@ -241,6 +252,7 @@ PAGE = r"""<!doctype html>
     <button type="button" id="queue-btn">Add to queue</button>
     <button type="button" class="secondary" id="metadata-btn">Get metadata</button>
     <pre id="result" role="status">Results will appear here.</pre>
+    <div class="muted small" id="settings-note">Your selected options are saved automatically.</div>
   </section>
 
   <section class="card">
@@ -268,7 +280,7 @@ PAGE = r"""<!doctype html>
 <script>
   const $ = id => document.getElementById(id);
   const els = {
-    url: $("url"), mode: $("mode"), quality: $("quality"),
+    url: $("url"), playlist: $("playlist"), mode: $("mode"), quality: $("quality"),
     qualityBox: $("quality-box"), bitrate: $("audio-bitrate"),
     bitrateLabel: $("audio-bitrate-label"), bitrateHint: $("audio-bitrate-hint"),
     thumbnail: $("embed-thumbnail"), metadata: $("embed-metadata"),
@@ -281,13 +293,13 @@ PAGE = r"""<!doctype html>
     historyStatus: $("history-status")
   };
   const formInputs = [
-    els.url, els.mode, els.quality, els.bitrate, els.thumbnail,
+    els.url, els.playlist, els.mode, els.quality, els.bitrate, els.thumbnail,
     els.metadata, els.categories, els.remove
   ];
 
   const state = {
     jobs: [], selectedJobId: null, queueJson: "", completed: -1,
-    failures: 0, timer: null
+    failures: 0, timer: null, touched: false, saveTimer: null
   };
 
   /* ---------- helpers ---------- */
@@ -332,8 +344,15 @@ PAGE = r"""<!doctype html>
     return data;
   }
 
-  function fileLink(name, label) {
-    return `<a href="/files/${encodeURIComponent(name)}" download>${escapeHtml(label || name)}</a>`;
+  function fileLink(path, label) {
+    const href = "/files/" + path.split("/").map(encodeURIComponent).join("/");
+    return `<a href="${href}" download>${escapeHtml(label || path.split("/").pop())}</a>`;
+  }
+
+  function resultFiles(job) {
+    const r = job.result;
+    if (!r) return [];
+    return r.files?.length ? r.files : (r.file ? [r.file] : []);
   }
 
   /* ---------- form state ---------- */
@@ -345,6 +364,7 @@ PAGE = r"""<!doctype html>
   function currentRequest() {
     return {
       url: els.url.value.trim(),
+      playlist: els.playlist.checked,
       mode: els.mode.value,
       quality: els.quality.value,
       audio_bitrate: els.bitrate.value,
@@ -369,7 +389,13 @@ PAGE = r"""<!doctype html>
 
   function updateCommand() {
     const r = currentRequest();
-    const args = ["yt-dlp", "--no-playlist"];
+    const args = ["yt-dlp"];
+    if (r.playlist) {
+      args.push("--yes-playlist", "--ignore-errors", "-o",
+        "%(playlist_title)s/%(playlist_index)s %(title)s [%(id)s].%(ext)s");
+    } else {
+      args.push("--no-playlist", "-o", "%(title)s [%(id)s].%(ext)s");
+    }
 
     if (r.mode === "audio") {
       const kbps = r.audio_bitrate === "best" ? "192" : r.audio_bitrate;
@@ -398,31 +424,75 @@ PAGE = r"""<!doctype html>
     els.command.textContent = args.map(shellQuote).join(" ");
   }
 
-  function saveSettings() {
+  function optionsOnly(request) {
+    const { url, ...options } = request;  // the URL is per-job, never saved
+    return options;
+  }
+
+  function applySettings(s) {
+    if (s.mode) els.mode.value = s.mode;
+    if (s.quality) els.quality.value = s.quality;
+    if (s.audio_bitrate) els.bitrate.value = s.audio_bitrate;
+    els.playlist.checked = Boolean(s.playlist);
+    els.thumbnail.checked = Boolean(s.embed_thumbnail);
+    // Older versions stored these under different names.
+    els.metadata.checked = Boolean(s.embed_metadata ?? s.embed_chapters);
+    els.remove.checked = Boolean(
+      s.remove_sponsorblock_sections ?? s.sponsorblock_remove
+    );
+    if (Array.isArray(s.sponsorblock_categories)) {
+      for (const o of els.categories.options) {
+        o.selected = s.sponsorblock_categories.includes(o.value);
+      }
+    }
+  }
+
+  function saveLocal() {
     try {
       localStorage.setItem("yt-dlp-settings", JSON.stringify(currentRequest()));
     } catch (_) { /* storage unavailable */ }
   }
 
+  function pushSettings() {
+    // Debounced so dragging through options doesn't send a request per click.
+    clearTimeout(state.saveTimer);
+    state.saveTimer = setTimeout(() => {
+      api("/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(optionsOnly(currentRequest()))
+      }).catch(() => { /* offline: the browser copy still has it */ });
+    }, 400);
+  }
+
+  function saveSettings() {
+    state.touched = true;
+    saveLocal();
+    pushSettings();
+  }
+
   function loadSettings() {
+    // Instant: this browser's last choices (also remembers the URL).
     try {
       const s = JSON.parse(localStorage.getItem("yt-dlp-settings") || "{}");
       if (s.url) els.url.value = s.url;
-      if (s.mode) els.mode.value = s.mode;
-      if (s.quality) els.quality.value = s.quality;
-      if (s.audio_bitrate) els.bitrate.value = s.audio_bitrate;
-      // Older versions stored these under different names.
-      els.thumbnail.checked = Boolean(s.embed_thumbnail);
-      els.metadata.checked = Boolean(s.embed_metadata ?? s.embed_chapters);
-      els.remove.checked = Boolean(
-        s.remove_sponsorblock_sections ?? s.sponsorblock_remove
-      );
-      if (Array.isArray(s.sponsorblock_categories)) {
-        for (const o of els.categories.options) {
-          o.selected = s.sponsorblock_categories.includes(o.value);
-        }
-      }
+      applySettings(s);
     } catch (_) { /* ignore malformed settings */ }
+  }
+
+  async function syncSettings() {
+    // Then: the server's copy, shared by every browser and device.
+    try {
+      const data = await api("/settings");
+      if (!data.saved) {
+        pushSettings();  // nothing on the server yet: seed it from this browser
+      } else if (!state.touched) {
+        applySettings(data.options);
+        updateModeUI();
+        updateCommand();
+        saveLocal();
+      }
+    } catch (_) { /* server copy unavailable; keep the browser copy */ }
   }
 
   /* ---------- actions ---------- */
@@ -471,11 +541,22 @@ PAGE = r"""<!doctype html>
     els.result.textContent = "Looking up…";
     try {
       const d = await post("/metadata", currentRequest());
-      els.result.textContent = [
-        d.title || d.id,
-        [d.uploader, formatDuration(d.duration)].filter(Boolean).join(" · "),
-        d.webpage_url
-      ].filter(Boolean).join("\n");
+      if (d.playlist) {
+        const shown = (d.entries || []).map((t, i) => `  ${i + 1}. ${t}`);
+        if (d.count > shown.length) shown.push(`  … and ${d.count - shown.length} more`);
+        els.result.textContent = [
+          `Playlist: ${d.title || d.id}`,
+          `${d.count} video${d.count === 1 ? "" : "s"}`,
+          ...shown
+        ].join("\n");
+      } else {
+        els.result.textContent = [
+          d.title || d.id,
+          [d.uploader, formatDuration(d.duration)].filter(Boolean).join(" · "),
+          d.webpage_url,
+          els.playlist.checked ? "(not a playlist: will download as a single video)" : ""
+        ].filter(Boolean).join("\n");
+      }
     } catch (error) {
       els.result.textContent = "Lookup failed: " + error.message;
     } finally {
@@ -505,16 +586,29 @@ PAGE = r"""<!doctype html>
     }
     els.queue.innerHTML = state.jobs.map(job => {
       const r = job.request || {};
-      const details = [r.mode, r.mode === "video" ? r.quality : null]
-        .filter(Boolean).join(" · ");
-      const file = job.result?.file;
+      const res = job.result || {};
+      const details = [
+        r.playlist ? "playlist" : null,
+        r.mode,
+        r.mode === "video" ? r.quality : null,
+        res.playlist
+          ? `${res.downloaded} of ${res.count} downloaded` +
+            (res.failed ? ` (${res.failed} failed)` : "")
+          : null
+      ].filter(Boolean).join(" · ");
+      const files = resultFiles(job);
+      const links = files.length === 1
+        ? `<div>${fileLink(files[0], "Download " + files[0].split("/").pop())}</div>`
+        : files.length
+          ? `<div class="file-list">${files.map(f => `<div>${fileLink(f)}</div>`).join("")}</div>`
+          : "";
       return `<div class="queue-item ${job.job_id === state.selectedJobId ? "selected" : ""}"
           tabindex="0" data-job-id="${escapeHtml(job.job_id)}">
         <span class="queue-status ${escapeHtml(job.status)}">${escapeHtml(job.status)}</span>
         <strong>${escapeHtml(jobTitle(job))}</strong>
         <div class="muted">${escapeHtml(details)}</div>
         ${job.progress ? `<div class="queue-progress">${escapeHtml(job.progress)}</div>` : ""}
-        ${file ? `<div>${fileLink(file, "Download " + file)}</div>` : ""}
+        ${links}
         ${job.error ? `<div class="queue-error">${escapeHtml(job.error)}</div>` : ""}
       </div>`;
     }).join("");
@@ -552,6 +646,7 @@ PAGE = r"""<!doctype html>
           <div class="muted small">
             ${escapeHtml(new Date(row.downloaded_at).toLocaleString())}
             · ${escapeHtml([row.mode, row.quality].filter(Boolean).join(" "))}
+            ${row.playlist_title ? "· from " + escapeHtml(row.playlist_title) : ""}
           </div>
           ${row.file ? `<div>${fileLink(row.file)}</div>` : ""}
         </div>`).join("") : "No downloads yet.";
@@ -611,6 +706,7 @@ PAGE = r"""<!doctype html>
   loadSettings();
   updateModeUI();
   updateCommand();
+  syncSettings();
 
   for (const input of formInputs) {
     input.addEventListener("input", () => { updateModeUI(); updateCommand(); saveSettings(); });
@@ -715,6 +811,19 @@ def get_job(job_id):
     return forward("GET", f"/queue/{quote(job_id, safe='')}", timeout=10)
 
 
+@app.get("/settings")
+def get_settings():
+    return forward("GET", "/settings", timeout=10)
+
+
+@app.put("/settings")
+def put_settings():
+    return forward(
+        "PUT", "/settings",
+        json=request.get_json(silent=True) or {}, timeout=10,
+    )
+
+
 @app.get("/history")
 def get_history():
     return forward("GET", "/history", params=request.args, timeout=10)
@@ -726,7 +835,7 @@ PASS_HEADERS = (
 )
 
 
-@app.get("/files/<filename>")
+@app.get("/files/<path:filename>")
 def get_file(filename):
     """Stream a finished file through, without buffering it in memory."""
     headers = {"Accept-Encoding": "identity"}
@@ -735,7 +844,7 @@ def get_file(filename):
 
     try:
         upstream = http.get(
-            f"{API}/files/{quote(filename, safe='')}",
+            f"{API}/files/{quote(filename, safe='/')}",
             headers=headers, stream=True, timeout=(5, 60),
         )
     except requests.RequestException as exc:
