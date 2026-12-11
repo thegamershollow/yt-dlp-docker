@@ -8,7 +8,9 @@ Endpoints
   GET  /queue             job summaries (no logs)
   GET  /queue/{job_id}    one job, including its console log
   GET  /history           recent completed downloads (newest first)
-  GET  /files/{filename}  fetch a finished file from the downloads directory
+  GET  /settings          saved default options
+  PUT  /settings          save default options
+  GET  /files/{path}      fetch a finished file from the downloads directory
 
 The queue lives in memory and is processed by a single worker, so this must
 run with exactly one uvicorn worker process.
@@ -18,6 +20,7 @@ import asyncio
 import json
 import os
 import shutil
+import tempfile
 import time
 import uuid
 from collections import deque
@@ -32,26 +35,20 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
+from yt_dlp.postprocessor import PostProcessor
 from yt_dlp.utils import YoutubeDLError, format_bytes, sanitize_filename
 
 HISTORY_FILE = Path(os.getenv("HISTORY_FILE", "/config/download-history.jsonl"))
+SETTINGS_FILE = Path(os.getenv("SETTINGS_FILE", "/config/settings.json"))
 DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", "/downloads"))
 SCRATCH_DIR = Path(os.getenv("SCRATCH_DIR", "/scratch"))
 
-# "id"    -> dQw4w9WgXcQ.mp4
-# "title" -> Never Gonna Give You Up [dQw4w9WgXcQ].mp4
-FILENAME_MODE = os.getenv("FILENAME_MODE", "id")
 CONCURRENT_FRAGMENTS = int(os.getenv("CONCURRENT_FRAGMENTS", "4"))
 MAX_LOG_LINES = 500
 MAX_FINISHED_JOBS = 50
 
-# Sidecar files that are never the final media file.
-SIDECAR_SUFFIXES = {
-    ".part", ".ytdl", ".temp", ".json", ".jpg", ".jpeg", ".png", ".webp",
-    ".vtt", ".srt", ".description",
-}
-
 history_lock = Lock()
+settings_lock = Lock()
 jobs_lock = Lock()
 jobs: dict[str, dict] = {}
 download_queue: asyncio.Queue[str] = asyncio.Queue()
@@ -67,8 +64,9 @@ Category = Literal[
 ]
 
 
-class Job(BaseModel):
-    url: str = Field(min_length=1, max_length=2048)
+class Options(BaseModel):
+    """Everything except the URL; these are the settings the UI remembers."""
+
     mode: Literal["video", "audio"] = "video"
     quality: Literal["best", "1080", "720", "480"] = "720"
     # video: "best" keeps the source audio, anything else re-encodes to AAC.
@@ -78,6 +76,18 @@ class Job(BaseModel):
     embed_metadata: bool = False
     sponsorblock_categories: list[Category] = Field(default_factory=list)
     remove_sponsorblock_sections: bool = False
+    # Download every video of a playlist into its own folder. When off, only
+    # the single video (or the first video of a bare playlist) is fetched.
+    playlist: bool = False
+
+    @field_validator("sponsorblock_categories")
+    @classmethod
+    def unique_categories(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(value))
+
+
+class Job(Options):
+    url: str = Field(min_length=1, max_length=2048)
 
     @field_validator("url")
     @classmethod
@@ -86,11 +96,6 @@ class Job(BaseModel):
         if not value.lower().startswith(("http://", "https://")):
             raise ValueError("URL must start with http:// or https://")
         return value
-
-    @field_validator("sponsorblock_categories")
-    @classmethod
-    def unique_categories(cls, value: list[str]) -> list[str]:
-        return list(dict.fromkeys(value))
 
 
 class DownloadFailed(RuntimeError):
@@ -148,6 +153,7 @@ class JobLogger:
 
     def __init__(self, job_id: str | None):
         self.job_id = job_id
+        self.errors: list[str] = []  # kept even for jobs without a log
 
     def debug(self, message: str):
         append_log(self.job_id, message)
@@ -158,6 +164,8 @@ class JobLogger:
         append_log(self.job_id, f"WARNING: {message}")
 
     def error(self, message: str):
+        message = message.removeprefix("ERROR: ").strip()
+        self.errors.append(message)
         append_log(self.job_id, f"ERROR: {message}")
 
 
@@ -171,6 +179,13 @@ def progress_hook(job_id: str | None):
             return
 
         name = Path(data.get("filename") or "").name
+        info = data.get("info_dict") or {}
+        position = ""
+        if info.get("playlist_index") and (
+            info.get("n_entries") or info.get("playlist_count")
+        ):
+            total = info.get("n_entries") or info.get("playlist_count")
+            position = f"[{info['playlist_index']}/{total}] "
         status = data.get("status")
 
         if status == "downloading":
@@ -180,10 +195,10 @@ def progress_hook(job_id: str | None):
             last_update = now
 
             done = data.get("downloaded_bytes") or 0
-            total = data.get("total_bytes") or data.get("total_bytes_estimate")
-            percent = done / total * 100 if total else None
+            size = data.get("total_bytes") or data.get("total_bytes_estimate")
+            percent = done / size * 100 if size else None
 
-            text = "Downloading " + (
+            text = position + "Downloading " + (
                 f"{percent:.1f}%" if percent is not None else format_bytes(done)
             )
             if data.get("speed"):
@@ -198,10 +213,10 @@ def progress_hook(job_id: str | None):
                 bucket = int(percent // 10)
                 if logged_bucket.get(name) != bucket:
                     logged_bucket[name] = bucket
-                    append_log(job_id, f"{name}: {bucket * 10}%")
+                    append_log(job_id, f"{position}{name}: {bucket * 10}%")
         elif status == "finished":
-            update_job(job_id, progress="Post-processing…")
-            append_log(job_id, f"{name}: download finished")
+            update_job(job_id, progress=position + "Post-processing…")
+            append_log(job_id, f"{position}{name}: download finished")
 
     return hook
 
@@ -229,19 +244,27 @@ def make_ydl_options(
         "quiet": True,
         "noprogress": True,
         "no_warnings": False,
-        "noplaylist": True,
-        "playlistend": 1,  # a bare playlist URL must not fetch everything
+        "noplaylist": not job.playlist,
         "socket_timeout": 30,
         "color": "no_color",
         "logger": JobLogger(job_id),
     }
+
+    if not job.playlist:
+        options["playlistend"] = 1  # a bare playlist URL must not fetch all
 
     if not download:
         # Metadata lookups need no format selection or post-processing, and
         # must not fail just because a format is unavailable.
         options["skip_download"] = True
         options["ignore_no_formats_error"] = True
+        if job.playlist:
+            options["extract_flat"] = "in_playlist"  # list, don't resolve
         return options
+
+    if job.playlist:
+        # One unavailable video must not abort the rest of the playlist.
+        options["ignoreerrors"] = "only_download"
 
     assert workdir is not None
     options["outtmpl"] = str(workdir / "%(id)s.%(ext)s")
@@ -330,43 +353,43 @@ def first_entry(info: dict) -> dict:
     return info
 
 
-def find_output(info: dict, workdir: Path) -> Path | None:
-    """Locate the final processed file, preferring yt-dlp's own report."""
-    for item in info.get("requested_downloads") or []:
-        filepath = item.get("filepath")
-        if filepath and Path(filepath).is_file():
-            return Path(filepath)
-
-    candidates = [
-        path
-        for path in workdir.iterdir()
-        if path.is_file() and path.suffix.lower() not in SIDECAR_SUFFIXES
-    ]
-    return max(candidates, key=lambda p: p.stat().st_size, default=None)
+def safe_name(value: str, limit: int = 150) -> str:
+    name = sanitize_filename(str(value), restricted=False)[:limit].strip(" .")
+    return Path(name).name or "untitled"
 
 
-def move_to_downloads(source: Path, info: dict) -> Path:
-    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+def move_to_downloads(source: Path, info: dict, job: Job) -> str:
+    """Move a finished file into /downloads; return its path relative to it.
 
-    media_id = info.get("id") or source.stem
-    if FILENAME_MODE == "title" and info.get("title"):
-        title = sanitize_filename(info["title"], restricted=False)[:150].strip()
-        base = f"{title} [{media_id}]"
-    else:
-        base = str(media_id)
-    base = Path(base).name  # never allow path separators
+    Single video:  VIDEO_TITLE [VIDEO_ID].ext
+    Playlist:      PLAYLIST/VIDEO_NUM VIDEO_TITLE [VIDEO_ID].ext
+    """
+    media_id = safe_name(info.get("id") or source.stem, 80)
+    title = info.get("title")
+    base = f"{safe_name(title)} [{media_id}]" if title else media_id
 
-    destination = DOWNLOAD_DIR / f"{base}{source.suffix}"
+    folder = DOWNLOAD_DIR
+    if job.playlist and info.get("playlist_id"):
+        folder = DOWNLOAD_DIR / safe_name(
+            info.get("playlist_title") or info["playlist_id"], 100
+        )
+        index = info.get("playlist_index")
+        if index:
+            total = info.get("n_entries") or info.get("playlist_count") or index
+            base = f"{int(index):0{len(str(total))}d} {base}"
+
+    folder.mkdir(parents=True, exist_ok=True)
+    destination = folder / f"{base}{source.suffix}"
     counter = 1
     while destination.exists():
-        destination = DOWNLOAD_DIR / f"{base}-{counter}{source.suffix}"
+        destination = folder / f"{base}-{counter}{source.suffix}"
         counter += 1
 
     shutil.move(str(source), str(destination))
-    return destination
+    return destination.relative_to(DOWNLOAD_DIR).as_posix()
 
 
-def record_history(job: Job, result: dict) -> None:
+def record_history(job: Job, entry: dict) -> None:
     record = {
         "downloaded_at": now_iso(),
         "url": job.url,
@@ -377,8 +400,9 @@ def record_history(job: Job, result: dict) -> None:
         "embed_metadata": job.embed_metadata,
         "sponsorblock_categories": job.sponsorblock_categories,
         "remove_sponsorblock_sections": job.remove_sponsorblock_sections,
+        "playlist_title": entry.get("playlist_title"),
         **{
-            key: result[key]
+            key: entry.get(key)
             for key in ("id", "title", "duration", "uploader", "file")
         },
     }
@@ -388,7 +412,7 @@ def record_history(job: Job, result: dict) -> None:
             history.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def summarize_info(info: dict, file: Path | None) -> dict:
+def summarize_info(info: dict, file: str | None) -> dict:
     return {
         "id": info.get("id"),
         "title": info.get("title"),
@@ -396,42 +420,110 @@ def summarize_info(info: dict, file: Path | None) -> dict:
         "uploader": info.get("uploader"),
         "thumbnail": info.get("thumbnail"),
         "webpage_url": info.get("webpage_url"),
-        "file": file.name if file else None,
+        "playlist_title": info.get("playlist_title"),
+        "file": file,
     }
+
+
+class StoreFile(PostProcessor):
+    """Moves every finished video out of scratch the moment it is ready.
+
+    That keeps scratch from filling up on big playlists, and means videos
+    that already finished survive a failure later in the playlist.
+    """
+
+    def __init__(self, downloader, job: Job):
+        super().__init__(downloader)
+        self.job = job
+        self.stored: list[dict] = []
+
+    def run(self, info):
+        filepath = info.get("filepath")
+        if not (filepath and Path(filepath).is_file()):
+            for item in info.get("requested_downloads") or []:
+                candidate = item.get("filepath")
+                if candidate and Path(candidate).is_file():
+                    filepath = candidate
+                    break
+        if not (filepath and Path(filepath).is_file()):
+            self.report_warning("No output file found for this video")
+            return [], info
+
+        entry = summarize_info(info, move_to_downloads(Path(filepath), info, self.job))
+        self.stored.append(entry)
+        record_history(self.job, entry)
+        return [], info
+
+
+def process_metadata(job: Job) -> dict:
+    with yt_dlp.YoutubeDL(make_ydl_options(job, download=False)) as ydl:
+        info = ydl.extract_info(job.url, download=False)
+    if not info:
+        raise DownloadFailed("yt-dlp returned no information for this URL")
+
+    if job.playlist and info.get("_type") == "playlist":
+        entries = [entry for entry in (info.get("entries") or []) if entry]
+        return {
+            "playlist": True,
+            "id": info.get("id"),
+            "title": info.get("title"),
+            "uploader": info.get("uploader") or info.get("channel"),
+            "webpage_url": info.get("webpage_url"),
+            "count": info.get("playlist_count") or len(entries),
+            "entries": [e.get("title") or e.get("url") for e in entries[:10]],
+        }
+    return {"playlist": False, **summarize_info(first_entry(info), None)}
 
 
 def process(job: Job, download: bool, job_id: str | None = None) -> dict:
     """Blocking work; always called through run_in_threadpool."""
     if not download:
-        with yt_dlp.YoutubeDL(make_ydl_options(job, download=False)) as ydl:
-            info = ydl.extract_info(job.url, download=False)
-        if not info:
-            raise DownloadFailed("yt-dlp returned no information for this URL")
-        return summarize_info(first_entry(info), None)
+        return process_metadata(job)
 
     # A private directory per job keeps concurrent jobs from colliding and
     # lets us delete every leftover (.part, thumbnails, ...) in one go.
     workdir = SCRATCH_DIR / (job_id or uuid.uuid4().hex)
     workdir.mkdir(parents=True, exist_ok=True)
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     try:
         options = make_ydl_options(
             job, download=True, job_id=job_id, workdir=workdir
         )
         with yt_dlp.YoutubeDL(options) as ydl:
+            store = StoreFile(ydl, job)
+            ydl.add_post_processor(store, when="after_video")
             info = ydl.extract_info(job.url, download=True)
-        if not info:
-            raise DownloadFailed("yt-dlp returned no information for this URL")
 
-        info = first_entry(info)
-        output = find_output(info, workdir)
-        if output is None:
+        stored = store.stored
+        if not stored:
+            errors = options["logger"].errors
             raise DownloadFailed(
-                "Download finished but no output file was produced"
+                "; ".join(errors[-3:])
+                or "Download finished but no output file was produced"
             )
 
-        result = summarize_info(info, move_to_downloads(output, info))
-        record_history(job, result)
-        return result
+        files = [entry["file"] for entry in stored]
+        if job.playlist and info and info.get("_type") == "playlist":
+            entries = [entry for entry in (info.get("entries") or [])]
+            total = info.get("playlist_count") or len(entries) or len(stored)
+            if len(stored) < total:
+                append_log(
+                    job_id,
+                    f"{total - len(stored)} of {total} videos could not be downloaded",
+                )
+            return {
+                "playlist": True,
+                "id": info.get("id"),
+                "title": info.get("title"),
+                "uploader": info.get("uploader") or info.get("channel"),
+                "webpage_url": info.get("webpage_url"),
+                "count": total,
+                "downloaded": len(stored),
+                "failed": max(0, total - len(stored)),
+                "file": None,
+                "files": files,
+            }
+        return {"playlist": False, **stored[0], "files": files}
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -552,6 +644,43 @@ def get_job(job_id: str):
         return {**summarize_job(job), "log": list(job["log"])}
 
 
+def read_saved_settings() -> Options | None:
+    try:
+        return Options.model_validate_json(SETTINGS_FILE.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None  # missing or corrupt: behave as if nothing was saved
+
+
+@app.get("/settings")
+def get_settings():
+    """The saved default options, or the built-in defaults if none saved."""
+    with settings_lock:
+        saved = read_saved_settings()
+    return {
+        "saved": saved is not None,
+        "options": (saved or Options()).model_dump(),
+    }
+
+
+@app.put("/settings")
+def put_settings(options: Options):
+    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with settings_lock:
+        # Write to a temp file and rename, so a crash can't leave half a file.
+        fd, tmp = tempfile.mkstemp(
+            dir=SETTINGS_FILE.parent, prefix=".settings-", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                file.write(options.model_dump_json(indent=2))
+            os.chmod(tmp, 0o644)  # mkstemp creates 0600
+            os.replace(tmp, SETTINGS_FILE)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+    return {"saved": True, "options": options.model_dump()}
+
+
 @app.get("/history")
 def history(limit: int = Query(100, ge=1, le=1000)):
     """The most recent downloads, newest first."""
@@ -576,14 +705,15 @@ def history(limit: int = Query(100, ge=1, le=1000)):
     return records
 
 
-@app.get("/files/{filename}")
+@app.get("/files/{filename:path}")
 def serve_file(filename: str):
-    # Serve only direct children of the downloads directory.
-    if Path(filename).name != filename or filename in {".", ".."}:
+    # Serve only files that really live inside the downloads directory
+    # (playlist videos sit in a subfolder, so the path may contain "/").
+    root = DOWNLOAD_DIR.resolve()
+    path = (root / filename).resolve()
+    if not path.is_relative_to(root):
         raise HTTPException(status_code=400, detail="Invalid filename")
-
-    path = (DOWNLOAD_DIR / filename).resolve()
-    if path.parent != DOWNLOAD_DIR.resolve() or not path.is_file():
+    if not path.is_file():
         raise HTTPException(status_code=404, detail="File not found")
 
-    return FileResponse(path, filename=filename)
+    return FileResponse(path, filename=path.name)
